@@ -1780,6 +1780,15 @@ class urma_socket_t {
                                       : state_->local_jetty_id_;
   }
 
+  // Port zero means that the corresponding handshake endpoint was unavailable.
+  std::pair<asio::ip::tcp::endpoint, asio::ip::tcp::endpoint>
+  handshake_tcp_endpoints() const noexcept {
+    return {{handshake_local_address_,
+             static_cast<uint16_t>(handshake_local_port_)},
+            {handshake_remote_address_,
+             static_cast<uint16_t>(handshake_remote_port_)}};
+  }
+
   constexpr static uint32_t urma_md5_header =
       struct_pack::get_type_code<urma_socket_info>();
   constexpr static char urma_md5_first_header =

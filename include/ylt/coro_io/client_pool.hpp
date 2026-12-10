@@ -14,6 +14,7 @@
  * limitations under the License.
  */
 #pragma once
+#include "ylt/coro_io/rpc_perf.hpp"
 
 #include <async_simple/Executor.h>
 #include <async_simple/Promise.h>
@@ -302,7 +303,15 @@ class client_pool : public std::enable_shared_from_this<
   };
 
   async_simple::coro::Lazy<std::unique_ptr<client_t>> get_client(
-      const typename client_t::config& client_config) {
+      const typename client_t::config& client_config
+#ifdef YLT_RPC_PERF_ENABLED
+      , bool collect_rpc_perf = false
+#endif
+  ) {
+#ifdef YLT_RPC_PERF_ENABLED
+    ylt::rpc_perf::Point perf(ylt::rpc_perf::Key::YLT_RPC_CLIENT_GET_CONNECTION,
+                             ylt::rpc_perf::Level::MODULE, collect_rpc_perf, true);
+#endif
     std::unique_ptr<client_t> client;
     free_clients_.try_dequeue(client);
     if (!client) {
@@ -314,6 +323,9 @@ class client_pool : public std::enable_shared_from_this<
       if (!client->init_config(client_config))
         AS_UNLIKELY {
           ELOG_ERROR << "init client config failed.";
+#ifdef YLT_RPC_PERF_ENABLED
+          perf.end(false);
+#endif
           co_return nullptr;
         }
       co_await reconnect(client, this->weak_from_this());
@@ -321,6 +333,9 @@ class client_pool : public std::enable_shared_from_this<
     else {
       ELOG_TRACE << "get free client{" << client.get() << "}. from queue";
     }
+#ifdef YLT_RPC_PERF_ENABLED
+    if (collect_rpc_perf) perf.end(client && !client->has_closed());
+#endif
     co_return std::move(client);
   }
 
@@ -443,10 +458,18 @@ class client_pool : public std::enable_shared_from_this<
 
   template <typename T>
   async_simple::coro::Lazy<return_type<T>> send_request(
-      T op, typename client_t::config& client_config) {
+      T op, typename client_t::config& client_config
+#ifdef YLT_RPC_PERF_ENABLED
+      , bool collect_rpc_perf = false
+#endif
+  ) {
     // return type: Lazy<expected<T::returnType,std::errc>>
     ELOG_TRACE << "try send request to " << host_name_;
-    auto client = co_await get_client(client_config);
+    auto client = co_await get_client(client_config
+#ifdef YLT_RPC_PERF_ENABLED
+                                      , collect_rpc_perf
+#endif
+    );
     watcher<uint64_t, std::memory_order_relaxed> w(inusing_client_cnt_);
     watcher<uint64_t, std::memory_order_release> w2(parallel_request_cnt_);
     if (!client) {
@@ -479,6 +502,13 @@ class client_pool : public std::enable_shared_from_this<
   decltype(auto) send_request(T op) {
     return send_request(std::move(op), pool_config_.client_config);
   }
+
+#ifdef YLT_RPC_PERF_ENABLED
+  template <typename T>
+  decltype(auto) send_request_with_perf(T op) {
+    return send_request(std::move(op), pool_config_.client_config, true);
+  }
+#endif
 
   /**
    * @brief approx free connection of client pools

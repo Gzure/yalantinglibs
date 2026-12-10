@@ -62,6 +62,18 @@ inline std::pair<coro_rpc::err_code, std::string> execute(
   using T = decltype(func);
   using param_type = util::function_parameters_t<T>;
   using return_type = util::function_return_type_t<T>;
+#ifdef YLT_RPC_PERF_ENABLED
+  const bool perf_urma = context_info->perf_is_urma();
+  ylt::rpc_perf::UrmaHandlerScope perf_handler_scope(perf_urma);
+  auto serialize = [perf_urma](auto&&... result) {
+    ylt::rpc_perf::Point point(ylt::rpc_perf::Key::YLT_RPC_SERVER_SERIALIZE,
+                               ylt::rpc_perf::Level::MODULE, perf_urma);
+    auto buffer = serialize_proto::serialize(
+        std::forward<decltype(result)>(result)...);
+    point.end(true);
+    return buffer;
+  };
+#endif
 
   if constexpr (!std::is_void_v<param_type>) {
     using First = std::tuple_element_t<0, param_type>;
@@ -79,6 +91,11 @@ inline std::pair<coro_rpc::err_code, std::string> execute(
 
     bool is_ok = true;
     constexpr size_t size = std::tuple_size_v<decltype(args)>;
+#ifdef YLT_RPC_PERF_ENABLED
+    ylt::rpc_perf::Point decode(ylt::rpc_perf::Key::YLT_RPC_SERVER_DESERIALIZE,
+                                ylt::rpc_perf::Level::MODULE,
+                                perf_urma && size > 0);
+#endif
     if constexpr (size > 0) {
       is_ok = serialize_proto::deserialize_to(args, data);
     }
@@ -100,11 +117,17 @@ inline std::pair<coro_rpc::err_code, std::string> execute(
       }
       if (!is_ok) {
         AS_UNLIKELY {
+#ifdef YLT_RPC_PERF_ENABLED
+          decode.end(false);
+#endif
           return std::pair{err_code{errc::invalid_rpc_arguments},
                            "invalid rpc arg"s};
         }
       }
     }
+#ifdef YLT_RPC_PERF_ENABLED
+    decode.end(true);
+#endif
 
     if constexpr (std::is_void_v<return_type>) {
       if constexpr (std::is_void_v<Self>) {
@@ -133,19 +156,31 @@ inline std::pair<coro_rpc::err_code, std::string> execute(
                                           std::move(args)));
         }
       }
+#ifdef YLT_RPC_PERF_ENABLED
+      return std::pair{err_code{}, serialize()};
+#else
       return std::pair{err_code{}, serialize_proto::serialize()};
+#endif
     }
     else {
       if constexpr (std::is_void_v<Self>) {
         auto ret = std::apply(func, std::move(args));
+#ifdef YLT_RPC_PERF_ENABLED
+        return std::pair{err_code{}, serialize(std::move(ret))};
+#else
         return std::pair{err_code{},
                          serialize_proto::serialize(std::move(ret))};
+#endif
       }
       else {
         auto ret = std::apply(func, std::tuple_cat(std::forward_as_tuple(*self),
                                                    std::move(args)));
+#ifdef YLT_RPC_PERF_ENABLED
+        return std::pair{err_code{}, serialize(std::move(ret))};
+#else
         return std::pair{err_code{},
                          serialize_proto::serialize(std::move(ret))};
+#endif
       }
     }
   }
@@ -157,15 +192,27 @@ inline std::pair<coro_rpc::err_code, std::string> execute(
       else {
         (self->*func)();
       }
+#ifdef YLT_RPC_PERF_ENABLED
+      return std::pair{err_code{}, serialize()};
+#else
       return std::pair{err_code{}, serialize_proto::serialize()};
+#endif
     }
     else {
       if constexpr (std::is_void_v<Self>) {
+#ifdef YLT_RPC_PERF_ENABLED
+        return std::pair{err_code{}, serialize(func())};
+#else
         return std::pair{err_code{}, serialize_proto::serialize(func())};
+#endif
       }
       else {
+#ifdef YLT_RPC_PERF_ENABLED
+        return std::pair{err_code{}, serialize((self->*func)())};
+#else
         return std::pair{err_code{},
                          serialize_proto::serialize((self->*func)())};
+#endif
       }
     }
   }

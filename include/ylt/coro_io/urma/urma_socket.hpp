@@ -43,6 +43,7 @@
 #include <vector>
 
 #include "asio/dispatch.hpp"
+#include "ylt/coro_io/rpc_perf.hpp"
 #include "asio/ip/address.hpp"
 #include "asio/ip/tcp.hpp"
 #include "asio/posix/stream_descriptor.hpp"
@@ -150,11 +151,18 @@ struct urma_socket_shared_state_t
       public jfc_group_socket {
   using callback_t = async_simple::util::move_only_function<void(
       std::pair<std::error_code, std::size_t>)>;
+#ifdef YLT_RPC_PERF_ENABLED
+  using PerfKey = ylt::rpc_perf::Key;
+  using PerfLevel = ylt::rpc_perf::Level;
+#endif
 
   struct pending_send {
     urma_buffer_t buffer;
     std::size_t length;
     callback_t callback;
+#ifdef YLT_RPC_PERF_ENABLED
+    ylt::rpc_perf::SlotHandle completion;
+#endif
   };
 
   struct pending_recv {
@@ -175,7 +183,16 @@ struct urma_socket_shared_state_t
         recv_buffer_cnt_(recv_buffer_cnt),
         recv_queue_(recv_buffer_cnt + 1),
         recv_result_(cq_size),
-        send_callbacks_(send_buffer_cnt + 2) {}
+        send_callbacks_(send_buffer_cnt + 2) {
+#ifdef YLT_RPC_PERF_ENABLED
+    try {
+      perf_send_slots_ = std::make_unique<ylt::rpc_perf::Slot[]>(send_buffer_cnt + 2);
+      perf_send_capacity_ = send_buffer_cnt + 2;
+    } catch (...) {
+      // A socket remains usable without per-WR diagnostics.
+    }
+#endif
+  }
 
   ~urma_socket_shared_state_t() { release_resources(); }
 
@@ -500,6 +517,15 @@ struct urma_socket_shared_state_t
       return;
     }
 
+#ifdef YLT_RPC_PERF_ENABLED
+    auto slots = std::span(perf_send_slots_.get(), perf_send_capacity_);
+    auto completion = ylt::rpc_perf::SlotHandle::acquire(slots);
+    auto* cq_point = completion.get();
+    ylt::rpc_perf::Point wr_prepare(
+        perf_server_ ? PerfKey::YLT_URMA_S_SEND_WR_PREP
+                     : PerfKey::YLT_URMA_C_SEND_WR_PREP,
+        PerfLevel::MODULE);
+#endif
     urma_sge_t sge{reinterpret_cast<uint64_t>(buffer.addr),
                    static_cast<uint32_t>(length),
                    static_cast<urma_target_seg_t*>(buffer.seg), nullptr};
@@ -518,6 +544,9 @@ struct urma_socket_shared_state_t
       // after this point; reserving first also makes the window check
       // authoritative instead of racing with the post.
       if (!send_slots_) {
+#ifdef YLT_RPC_PERF_ENABLED
+        wr_prepare.end(false);
+#endif
         if (buffer)
           buffer_pool_->return_buffer(buffer);
         resume({std::make_error_code(std::errc::no_buffer_space), 0},
@@ -529,9 +558,15 @@ struct urma_socket_shared_state_t
       if (++send_seq_ == 0)
         ++send_seq_;
       seq = send_seq_;
-      reserved.emplace(
-          pending_send{std::move(buffer), length, std::move(callback)});
+      reserved.emplace(pending_send{std::move(buffer), length, std::move(callback)
+#ifdef YLT_RPC_PERF_ENABLED
+                                    , std::move(completion)
+#endif
+      });
       if (!send_slots_->push(seq, std::move(*reserved))) {
+#ifdef YLT_RPC_PERF_ENABLED
+        wr_prepare.end(false);
+#endif
         // Slot still occupied (in-flight window exhausted or a seq hole
         // collision): push leaves the value untouched, so settle it here.
         if (reserved->buffer)
@@ -547,8 +582,23 @@ struct urma_socket_shared_state_t
     }
     wr.send = send_wr;
     urma_jfs_wr_t* bad_wr = nullptr;
+#ifdef YLT_RPC_PERF_ENABLED
+    wr_prepare.end(true);
+    ylt::rpc_perf::Point post(
+        perf_server_ ? PerfKey::YLT_URMA_S_SEND_POST
+                     : PerfKey::YLT_URMA_C_SEND_POST,
+        PerfLevel::MODULE);
+#endif
     auto ec =
         make_urma_error(urma_post_jetty_send_wr(jetty_.get(), &wr, &bad_wr));
+#ifdef YLT_RPC_PERF_ENABLED
+    post.end(!ec);
+    if (!ec && cq_point) {
+      cq_point->start(perf_server_ ? PerfKey::YLT_URMA_S_SEND_CQ_WAIT
+                                    : PerfKey::YLT_URMA_C_SEND_CQ_WAIT,
+                      PerfLevel::DEBUG, true);
+    }
+#endif
     if (ec) {
       if (group_) {
         // Release the reservation; the post never reached the hardware.
@@ -567,8 +617,11 @@ struct urma_socket_shared_state_t
     }
     if (group_)
       return;  // already reserved above
-    send_callbacks_.push(
-        pending_send{std::move(buffer), length, std::move(callback)});
+    send_callbacks_.push(pending_send{std::move(buffer), length, std::move(callback)
+#ifdef YLT_RPC_PERF_ENABLED
+                                     , std::move(completion)
+#endif
+    });
   }
 
   void async_receive(callback_t&& callback) {
@@ -689,6 +742,9 @@ struct urma_socket_shared_state_t
       if (send_callbacks_.empty())
         return;
       auto pending = send_callbacks_.pop();
+#ifdef YLT_RPC_PERF_ENABLED
+      pending.completion.end(!ec);
+#endif
       if (pending.buffer)
         buffer_pool_->return_buffer(pending.buffer);
       resume({ec, pending.length}, std::move(pending.callback));
@@ -711,6 +767,9 @@ struct urma_socket_shared_state_t
         fail_on_error_completion(ec);
       return;
     }
+#ifdef YLT_RPC_PERF_ENABLED
+    pending->completion.end(!ec);
+#endif
     if (pending->buffer)
       buffer_pool_->return_buffer(pending->buffer);
     resume({ec, pending->length}, std::move(pending->callback));
@@ -726,7 +785,16 @@ struct urma_socket_shared_state_t
     // recv_queue_ are returned by release_resources().
     if (has_close_)
       return;
+#ifdef YLT_RPC_PERF_ENABLED
+    ylt::rpc_perf::Point recv(
+        perf_server_ ? PerfKey::YLT_URMA_S_RECV_PROCESS
+                     : PerfKey::YLT_URMA_C_RECV_PROCESS,
+        PerfLevel::KEY_MODULE);
+#endif
     if (recv_queue_.empty()) {
+#ifdef YLT_RPC_PERF_ENABLED
+      recv.end(false);
+#endif
       fail_pending(std::make_error_code(std::errc::protocol_error));
       close();
       return;
@@ -741,6 +809,9 @@ struct urma_socket_shared_state_t
       // hardware no longer owns it.
       auto flushed = recv_queue_.pop();
       buffer_pool_->return_buffer(flushed);
+#ifdef YLT_RPC_PERF_ENABLED
+      recv.end(false);
+#endif
       fail_on_error_completion(std::make_error_code(std::errc::io_error));
       return;
     }
@@ -754,6 +825,9 @@ struct urma_socket_shared_state_t
         auto buffer = recv_queue_.pop();
         buffer_pool_->return_buffer(buffer);
       }
+#ifdef YLT_RPC_PERF_ENABLED
+      recv.end(false);
+#endif
       if (recv_callback_) {
         resume({std::make_error_code(std::errc::connection_reset), 0},
                std::move(recv_callback_));
@@ -772,6 +846,9 @@ struct urma_socket_shared_state_t
     }
     if (recv_callback_) {
       recv_buffer_ = std::move(completed_buffer);
+#ifdef YLT_RPC_PERF_ENABLED
+      recv.end(!refill_ec);
+#endif
       resume({ec, cr.completion_len}, std::move(recv_callback_));
       return;
     }
@@ -779,12 +856,18 @@ struct urma_socket_shared_state_t
       ELOG_ERROR << "URMA recv result queue is full; cannot cache "
                     "completed recv buffer";
       buffer_pool_->return_buffer(completed_buffer);
+#ifdef YLT_RPC_PERF_ENABLED
+      recv.end(false);
+#endif
       fail_pending(std::make_error_code(std::errc::no_buffer_space));
       close();
       return;
     }
     recv_result_.push(
         pending_recv{{ec, cr.completion_len}, std::move(completed_buffer)});
+#ifdef YLT_RPC_PERF_ENABLED
+    recv.end(!refill_ec);
+#endif
   }
 
   void on_group_error(std::error_code ec) override {
@@ -1159,6 +1242,10 @@ struct urma_socket_shared_state_t
       std::size_t limit) {
     if (in_flight_sends() < limit)
       co_return std::error_code{};
+#ifdef YLT_RPC_PERF_ENABLED
+    perf_window_wait_.start(PerfKey::YLT_URMA_C_SEND_WINDOW_WAIT,
+                            PerfLevel::DEBUG, true);
+#endif
     write_promise_.emplace();
     co_return co_await write_promise_->getFuture();
   }
@@ -1168,6 +1255,9 @@ struct urma_socket_shared_state_t
       return;
     auto promise = std::move(*write_promise_);
     write_promise_.reset();
+#ifdef YLT_RPC_PERF_ENABLED
+    perf_window_wait_.end(!ec);
+#endif
     promise.setValue(ec);
   }
 
@@ -1180,6 +1270,9 @@ struct urma_socket_shared_state_t
       resume({ec, 0}, std::move(recv_callback_));
     while (!send_callbacks_.empty()) {
       auto pending = send_callbacks_.pop();
+#ifdef YLT_RPC_PERF_ENABLED
+      pending.completion.end(false);
+#endif
       quarantine(pending.buffer);
       resume({ec, 0}, std::move(pending.callback));
     }
@@ -1187,6 +1280,9 @@ struct urma_socket_shared_state_t
       // Shared JFC: drain_each visits every live slot, so sequence holes
       // cannot strand an entry.
       send_slots_->drain_each([this, ec](pending_send&& pending) {
+#ifdef YLT_RPC_PERF_ENABLED
+        pending.completion.end(false);
+#endif
         quarantine(pending.buffer);
         resume({ec, 0}, std::move(pending.callback));
       });
@@ -1379,6 +1475,13 @@ struct urma_socket_shared_state_t
     group_.reset();
   }
 
+#ifdef YLT_RPC_PERF_ENABLED
+  // Slots must outlive both pending-send containers.
+  std::unique_ptr<ylt::rpc_perf::Slot[]> perf_send_slots_;
+  std::size_t perf_send_capacity_ = 0;
+  ylt::rpc_perf::Point perf_window_wait_;
+  bool perf_server_ = false;
+#endif
   // Shared-JFC state (MC_YLT_URMA_SHARED_JFC=1, poll mode only). group_ is
   // reset last in release_resources(), after jetty_/jfr_, so the group's
   // JFC is destroyed after the jetties that feed it.
@@ -1642,6 +1745,9 @@ class urma_socket_t {
 
   async_simple::coro::Lazy<std::error_code> accept(
       std::string_view magic = "") noexcept {
+#ifdef YLT_RPC_PERF_ENABLED
+    state_->perf_server_ = true;
+#endif
     urma_socket_info peer_info{};
     std::vector<uint8_t> seg_ctx;
     auto ec = co_await read_handshake(peer_info, seg_ctx, magic);
@@ -1695,6 +1801,10 @@ class urma_socket_t {
                  callback_t&& callback) {
     state_->post_send(std::move(buffer), length, std::move(callback));
   }
+
+#ifdef YLT_RPC_PERF_ENABLED
+  bool perf_is_server() const noexcept { return state_->perf_server_; }
+#endif
 
   async_simple::coro::Lazy<std::error_code> waiting_write_over() {
     return state_->wait_for_send_slot(send_window_size_);

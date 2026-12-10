@@ -100,11 +100,20 @@ struct coro_rpc_protocol {
 
   template <typename Socket>
   static async_simple::coro::Lazy<std::error_code> read_head(
-      Socket& socket, req_header& req_head) {
+      Socket& socket, req_header& req_head
+#ifdef YLT_RPC_PERF_ENABLED
+      , ylt::rpc_perf::Point* first_header_byte = nullptr
+#endif
+  ) {
     // TODO: add a connection-level buffer in parameter to reuse memory
     char head_buffer[sizeof(req_header)];
+#ifdef YLT_RPC_PERF_ENABLED
+    auto buffer = asio::buffer(head_buffer, sizeof(req_header));
+    auto [ec, _] = co_await read_header_bytes(socket, buffer, first_header_byte);
+#else
     auto [ec, _] = co_await coro_io::async_read(
         socket, asio::buffer(head_buffer, sizeof(req_header)));
+#endif
     if (ec) [[unlikely]] {
       co_return std::move(ec);
     }
@@ -199,14 +208,24 @@ struct coro_rpc_protocol {
 
   template <typename Socket>
   static async_simple::coro::Lazy<std::error_code> read_first_head(
-      Socket& socket, req_header& req_head, std::string_view magic) {
+      Socket& socket, req_header& req_head, std::string_view magic
+#ifdef YLT_RPC_PERF_ENABLED
+      , ylt::rpc_perf::Point* first_header_byte = nullptr
+#endif
+  ) {
     // TODO: add a connection-level buffer in parameter to reuse memory
     assert(magic.size() < sizeof(req_header));
     char head_buffer[sizeof(req_header)];
     memcpy(head_buffer, magic.data(), magic.size());
+#ifdef YLT_RPC_PERF_ENABLED
+    auto buffer = asio::buffer(head_buffer + magic.size(),
+                               sizeof(req_header) - magic.size());
+    auto [ec, _] = co_await read_header_bytes(socket, buffer, first_header_byte);
+#else
     auto [ec, _] = co_await coro_io::async_read(
         socket, asio::buffer(head_buffer + magic.size(),
                              sizeof(req_header) - magic.size()));
+#endif
     if (ec) [[unlikely]] {
       co_return std::move(ec);
     }
@@ -220,6 +239,20 @@ struct coro_rpc_protocol {
     }
     co_return std::error_code{};
   }
+
+#ifdef YLT_RPC_PERF_ENABLED
+  template <typename Socket>
+  static auto read_header_bytes(Socket& socket, asio::mutable_buffer& buffer,
+                                ylt::rpc_perf::Point* first_header_byte) {
+    if constexpr (std::is_same_v<std::remove_cvref_t<Socket>,
+                                 coro_io::urma_socket_t>) {
+      return coro_io::detail::async_urma_read(socket, buffer, false,
+                                             first_header_byte);
+    } else {
+      return coro_io::async_read(socket, buffer);
+    }
+  }
+#endif
 
   static std::string prepare_response(std::string& rpc_result,
                                       const req_header& req_header,

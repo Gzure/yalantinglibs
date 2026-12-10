@@ -75,6 +75,7 @@
 #include "ylt/coro_io/heterogeneous_buffer.hpp"
 #include "ylt/coro_io/io_context_pool.hpp"
 #include "ylt/coro_io/socket_wrapper.hpp"
+#include "ylt/coro_io/rpc_perf.hpp"
 #include "ylt/coro_rpc/impl/errno.h"
 #include "ylt/struct_pack.hpp"
 #include "ylt/struct_pack/reflection.hpp"
@@ -106,6 +107,9 @@ struct request_config_t {
   std::span<char> resp_attachment_buf;
   // only meaningless if YLT_ENABLE_CUDA, -1 means use memory
   int request_attachment_gpu_id = -1, resp_attachment_buf_gpu_id = -1;
+#ifdef YLT_RPC_PERF_ENABLED
+  bool collect_rpc_perf = false;
+#endif
 };
 
 #ifdef GENERATE_BENCHMARK_DATA
@@ -1631,6 +1635,17 @@ class coro_rpc_client {
     async_simple::Promise<async_rpc_raw_result> promise_;
     coro_io::data_view response_attachment_buffer_;
     std::unique_ptr<rpc_trace_t> trace_;
+#ifdef YLT_RPC_PERF_ENABLED
+    ylt::rpc_perf::Point perf_resume_;
+    bool collect_rpc_perf_ = false;
+
+    void begin_perf_resume() noexcept {
+      if (collect_rpc_perf_) {
+        perf_resume_.start(ylt::rpc_perf::Key::YLT_RPC_CLIENT_RESPONSE_RESUME,
+                           ylt::rpc_perf::Level::DEBUG, true);
+      }
+    }
+#endif
     handler_t(std::unique_ptr<coro_io::period_timer> &&timer,
               async_simple::Promise<async_rpc_raw_result> &&promise,
               coro_io::data_view buffer = {})
@@ -1651,6 +1666,9 @@ class coro_rpc_client {
         trace_->finish(receive_end, resp_bytes,
                        header.err_code ? "rpc_error" : "ok", header.err_code);
       }
+#ifdef YLT_RPC_PERF_ENABLED
+      begin_perf_resume();
+#endif
       promise_.setValue(async_rpc_raw_result{async_rpc_raw_result_value_type{
           std::move(buffer), response_attachment_buffer_, header.err_code}});
     }
@@ -1665,6 +1683,9 @@ class coro_rpc_client {
                        static_cast<uint16_t>(timeout ? errc::timed_out
                                                      : errc::io_error));
       }
+#ifdef YLT_RPC_PERF_ENABLED
+      begin_perf_resume();
+#endif
       promise_.setValue(async_rpc_raw_result{ec});
     }
 
@@ -1784,17 +1805,27 @@ class coro_rpc_client {
   template <auto func, typename Socket, typename... Args>
   async_simple::coro::Lazy<rpc_error> send_request_for_impl(
       Socket &soc, request_config_t &config, uint32_t &id,
-      coro_io::period_timer &timer, rpc_trace_t *trace, Args &&...args) {
+      coro_io::period_timer &timer, rpc_trace_t *trace,
+#ifdef YLT_RPC_PERF_ENABLED
+      ylt::rpc_perf::Point &setup,
+#endif
+      Args &&...args) {
     if (control_->has_closed_)
       AS_UNLIKELY {
         ELOG_ERROR << "client has been closed, please re-connect"
                    << ", client_id: " << config_.client_id;
+#ifdef YLT_RPC_PERF_ENABLED
+        setup.end(false);
+#endif
         co_return rpc_error{errc::io_error,
                             "client has been closed, please re-connect"};
       }
 
 #ifdef YLT_ENABLE_SSL
     if (!ssl_init_ret_) {
+#ifdef YLT_RPC_PERF_ENABLED
+      setup.end(false);
+#endif
       co_return rpc_error{errc::not_connected};
     }
 #endif
@@ -1808,10 +1839,16 @@ class coro_rpc_client {
           .start([](auto &&) {
           });
     }
+#ifdef YLT_RPC_PERF_ENABLED
+    setup.end(true);
+#endif
     co_return co_await send_impl<func>(
         soc, id, trace,
         coro_io::data_view{config.request_attachment,
                            config.request_attachment_gpu_id},
+#ifdef YLT_RPC_PERF_ENABLED
+         config.collect_rpc_perf,
+#endif
         std::forward<Args>(args)...);
   }
 
@@ -1842,6 +1879,12 @@ class coro_rpc_client {
       char buffer[coro_rpc_protocol::RESP_HEAD_LEN];
       auto tp = std::chrono::steady_clock::now();
       ret = co_await coro_io::async_read(socket, asio::buffer(buffer));
+#ifdef YLT_RPC_PERF_ENABLED
+      ylt::rpc_perf::Point match(
+          ylt::rpc_perf::Key::YLT_RPC_CLIENT_RESPONSE_MATCH,
+          ylt::rpc_perf::Level::MODULE,
+          !ret.first && std::is_same_v<Socket, coro_io::urma_socket_t>);
+#endif
       [[maybe_unused]] auto ec = struct_pack::deserialize_to<
           struct_pack::sp_config::DISABLE_ALL_META_INFO>(
           header, std::string_view{buffer, buffer + sizeof(buffer)});
@@ -1865,6 +1908,9 @@ class coro_rpc_client {
         if (iter != controller->response_handler_table_.end())
           handler = iter->second;
       }
+#ifdef YLT_RPC_PERF_ENABLED
+      match.end(!ec && static_cast<bool>(handler));
+#endif
       if (!handler) {
         ELOG_ERROR << "unexists request ID: " << header.seq_num
                    << ". close the socket"
@@ -2027,8 +2073,15 @@ class coro_rpc_client {
   static async_simple::coro::Lazy<async_rpc_result<T>> deserialize_rpc_result(
       async_simple::Future<async_rpc_raw_result> future,
       std::weak_ptr<control_t> watcher, recving_guard guard,
-      uint64_t client_id) {
+      uint64_t client_id
+#ifdef YLT_RPC_PERF_ENABLED
+      , std::shared_ptr<handler_t> perf_handler
+#endif
+  ) {
     auto ret_ = co_await std::move(future);
+#ifdef YLT_RPC_PERF_ENABLED
+    if (perf_handler) perf_handler->perf_resume_.end(ret_.index() == 0);
+#endif
     guard.release();
     if (ret_.index() == 1) [[unlikely]] {  // local error
       auto &ret = std::get<1>(ret_);
@@ -2049,8 +2102,16 @@ class coro_rpc_client {
 
     bool has_error = false;
     auto &ret = std::get<0>(ret_);
+#ifdef YLT_RPC_PERF_ENABLED
+    ylt::rpc_perf::Point decode(
+        ylt::rpc_perf::Key::YLT_RPC_CLIENT_DESERIALIZE,
+        ylt::rpc_perf::Level::MODULE, static_cast<bool>(perf_handler));
+#endif
     auto result = handle_response_buffer<T>(ret.buffer_.read_buf_, ret.errc_,
                                             has_error, client_id);
+#ifdef YLT_RPC_PERF_ENABLED
+    decode.end(result.has_value());
+#endif
     if (has_error) {
       if (auto w = watcher.lock(); w) {
         close_socket_async(std::move(w));
@@ -2110,6 +2171,15 @@ class coro_rpc_client {
       async_rpc_result<decltype(get_return_type<func>())>>>
   send_request(request_config_t config, Args &&...args) {
     using rpc_return_t = decltype(get_return_type<func>());
+#ifdef YLT_RPC_PERF_ENABLED
+    config.collect_rpc_perf =
+        config.collect_rpc_perf &&
+        std::holds_alternative<coro_io::urma_socket_t::config_t>(
+            config_.socket_config);
+    ylt::rpc_perf::Point setup(
+        ylt::rpc_perf::Key::YLT_RPC_CLIENT_REQUEST_SETUP,
+        ylt::rpc_perf::Level::MODULE, config.collect_rpc_perf, true);
+#endif
     recving_guard guard(control_.get());
     uint32_t id;
     if (!config.request_timeout_duration) {
@@ -2126,6 +2196,9 @@ class coro_rpc_client {
         std::move(timer), std::move(promise),
         coro_io::data_view{config.resp_attachment_buf,
                            config.resp_attachment_buf_gpu_id});
+#ifdef YLT_RPC_PERF_ENABLED
+    handler->collect_rpc_perf_ = config.collect_rpc_perf;
+#endif
     if (control_->trace_rpc_) {
       std::lock_guard lock(control_->trace_endpoints_mtx_);
       handler->trace_ = std::make_unique<rpc_trace_t>(
@@ -2138,6 +2211,9 @@ class coro_rpc_client {
       is_ok = control_->response_handler_table_.try_emplace(id, handler).second;
     }
     if (!is_ok) [[unlikely]] {
+#ifdef YLT_RPC_PERF_ENABLED
+      setup.end(false);
+#endif
       if (handler->trace_) {
         handler->trace_->finish(
             {}, -1, "send_error",
@@ -2150,6 +2226,9 @@ class coro_rpc_client {
     auto result = co_await control_->socket_wrapper_.visit([&](auto &socket) {
       return send_request_for_impl<func>(socket, config, id, handler->timer(),
                                          handler->trace_.get(),
+#ifdef YLT_RPC_PERF_ENABLED
+                                          setup,
+#endif
                                          std::forward<Args>(args)...);
     });
     if (result) {
@@ -2176,7 +2255,11 @@ class coro_rpc_client {
     }
     co_return deserialize_rpc_result<rpc_return_t>(
         std::move(future), std::weak_ptr<control_t>{control_}, std::move(guard),
-        config_.client_id);
+        config_.client_id
+#ifdef YLT_RPC_PERF_ENABLED
+        , config.collect_rpc_perf ? std::move(handler) : nullptr
+#endif
+    );
   }
 
   uint32_t get_pipeline_size() const noexcept {
@@ -2187,9 +2270,22 @@ class coro_rpc_client {
   template <auto func, typename Socket, typename... Args>
   async_simple::coro::Lazy<rpc_error> send_impl(
       Socket &socket, uint32_t &id, rpc_trace_t *trace,
-      coro_io::data_view req_attachment, Args &&...args) {
+      coro_io::data_view req_attachment,
+#ifdef YLT_RPC_PERF_ENABLED
+      bool collect_rpc_perf,
+#endif
+      Args &&...args) {
+#ifdef YLT_RPC_PERF_ENABLED
+    using ylt::rpc_perf::Key;
+    using ylt::rpc_perf::Level;
+    using ylt::rpc_perf::Point;
+    Point serialize(Key::YLT_RPC_CLIENT_SERIALIZE, Level::MODULE, collect_rpc_perf);
+#endif
     auto buffer = prepare_buffer<func>(id, req_attachment.size(),
                                        std::forward<Args>(args)...);
+#ifdef YLT_RPC_PERF_ENABLED
+    serialize.end(!buffer.empty());
+#endif
     if (buffer.empty()) {
       co_return rpc_error{errc::message_too_large};
     }
@@ -2252,16 +2348,34 @@ class coro_rpc_client {
     }
     else {
 #endif
+#ifdef YLT_RPC_PERF_ENABLED
+      Point lock_wait;
+#endif
       while (true) {
         bool expected = false;
         if (write_mutex_.compare_exchange_weak(expected, true)) {
+#ifdef YLT_RPC_PERF_ENABLED
+          lock_wait.end(true);
+#endif
           break;
         }
+#ifdef YLT_RPC_PERF_ENABLED
+        if (collect_rpc_perf)
+          lock_wait.start(Key::YLT_RPC_CLIENT_WRITE_LOCK_WAIT, Level::DEBUG, true);
+        Point post(Key::YLT_RPC_CLIENT_WRITE_LOCK_POST, Level::DEBUG,
+                   collect_rpc_perf, true);
+        auto posted = co_await coro_io::post(
+            []() {
+            },
+            control_->executor_);
+        post.end(!posted.hasError());
+#else
         // switch to executor thread
         co_await coro_io::post(
             []() {
             },
             control_->executor_);
+#endif
       }
 #ifdef YLT_ENABLE_URMA
       // URMA backpressure: wait for send slots before posting new WRs.

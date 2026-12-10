@@ -40,6 +40,7 @@
 #include "ylt/coro_io/coro_io.hpp"
 #include "ylt/coro_io/data_view.hpp"
 #include "ylt/coro_io/heterogeneous_buffer.hpp"
+#include "ylt/coro_io/rpc_perf.hpp"
 #include "ylt/coro_io/socket_wrapper.hpp"
 #include "ylt/coro_rpc/impl/errno.h"
 #include "ylt/util/utils.hpp"
@@ -47,6 +48,9 @@
 #include "inject_action.hpp"
 #endif
 namespace coro_rpc {
+namespace protocol {
+struct coro_rpc_protocol;
+}
 class coro_connection;
 using rpc_conn = std::shared_ptr<coro_connection>;
 
@@ -68,6 +72,10 @@ struct context_info_t {
   };
   std::function<void(const std::error_code &, std::size_t)> complete_handler_;
   std::atomic<context_status> status_ = context_status::init;
+#ifdef YLT_RPC_PERF_ENABLED
+  ylt::rpc_perf::SlotHandle perf_request_;
+  bool perf_urma_ = false;
+#endif
 
  public:
   template <typename, typename>
@@ -118,6 +126,9 @@ struct context_info_t {
   coro_io::endpoint get_local_endpoint() const noexcept;
   coro_io::endpoint get_remote_endpoint() const noexcept;
   uint64_t get_request_id() const noexcept;
+#ifdef YLT_RPC_PERF_ENABLED
+  bool perf_is_urma() const noexcept { return perf_urma_; }
+#endif
   std::string_view get_rpc_function_name() const {
     return router_.get_name(key_);
   }
@@ -146,6 +157,26 @@ context_info_t<rpc_protocol> *&set_context();
 class coro_connection : public std::enable_shared_from_this<coro_connection> {
   using TransferCallback = async_simple::util::move_only_function<void(
       coro_io::socket_wrapper_t &&socket, std::string_view magic_number)>;
+#ifdef YLT_RPC_PERF_ENABLED
+  template <typename, typename>
+  friend class context_base;
+
+  struct ResponsePerfArgs {
+    ylt::rpc_perf::SlotHandle request;
+    bool urma = false;
+    bool rpc_ok = true;
+  };
+
+  struct ResponsePerf {
+    explicit ResponsePerf(ResponsePerfArgs args) noexcept
+        : request(std::move(args.request)), urma(args.urma), rpc_ok(args.rpc_ok) {}
+
+    ylt::rpc_perf::SlotHandle request;
+    ylt::rpc_perf::Point queue;
+    bool urma;
+    bool rpc_ok;
+  };
+#endif
 
  public:
   template <typename rpc_protocol_t>
@@ -238,6 +269,20 @@ class coro_connection : public std::enable_shared_from_this<coro_connection> {
 #endif
     auto context_info = std::make_shared<context_info_t<rpc_protocol>>(
         router, shared_from_this());
+#ifdef YLT_RPC_PERF_ENABLED
+    constexpr bool perf_urma =
+        std::is_same_v<Socket, coro_io::urma_socket_t> &&
+        std::is_same_v<rpc_protocol, protocol::coro_rpc_protocol>;
+    // Diagnostic capacity only. Exhaustion does not limit the response queue.
+    std::shared_ptr<std::array<ylt::rpc_perf::Slot, 32>> perf_requests;
+    if constexpr (perf_urma) {
+      try {
+        perf_requests = std::make_shared<std::array<ylt::rpc_perf::Slot, 32>>();
+      } catch (...) {
+        // A connection may still serve requests without a full-span probe.
+      }
+    }
+#endif
     uint64_t req_id = 0;
     reset_timer(req_id, "recv client data");
     for (;; ++req_id) {
@@ -245,6 +290,21 @@ class coro_connection : public std::enable_shared_from_this<coro_connection> {
       std::error_code ec;
       auto tp = std::chrono::steady_clock::now();
       // timer will be reset after rpc call response
+#ifdef YLT_RPC_PERF_ENABLED
+      auto request_perf =
+          perf_requests
+              ? ylt::rpc_perf::SlotHandle::acquire(*perf_requests, perf_requests)
+              : ylt::rpc_perf::SlotHandle{};
+      if constexpr (perf_urma) {
+        if (req_id == 0) {
+          ec = co_await rpc_protocol::read_first_head(
+              socket, req_head_tmp, magic_number, request_perf.get());
+        } else {
+          ec = co_await rpc_protocol::read_head(socket, req_head_tmp,
+                                               request_perf.get());
+        }
+      } else
+#endif
       if (req_id == 0) {
         ec = co_await rpc_protocol::read_first_head(socket, req_head_tmp,
                                                     magic_number);
@@ -257,6 +317,9 @@ class coro_connection : public std::enable_shared_from_this<coro_connection> {
       // less than RPC_HEAD_LEN. Incomplete data will be discarded.
       // So, no special handling of eof is required.
       if (ec) [[unlikely]] {
+#ifdef YLT_RPC_PERF_ENABLED
+        request_perf.end(false);
+#endif
         ELOG_INFO << "connection " << conn_id_ << " close: " << ec.message()
                   << ", request ID:" << req_id << ", cost time = "
                   << (std::chrono::steady_clock::now() - tp) /
@@ -272,6 +335,9 @@ class coro_connection : public std::enable_shared_from_this<coro_connection> {
 #endif
 #ifdef UNIT_TEST_INJECT
       if (g_action == inject_action::close_socket_after_read_header) {
+#ifdef YLT_RPC_PERF_ENABLED
+        request_perf.end(false);
+#endif
         ELOG_WARN << "inject action: close_socket_after_read_header, conn_id "
                   << conn_id_ << ", client_id " << client_id_
                   << ", request ID:" << req_id << ", cost time = "
@@ -310,6 +376,9 @@ class coro_connection : public std::enable_shared_from_this<coro_connection> {
 
       if (!serialize_proto.has_value())
         AS_UNLIKELY {
+#ifdef YLT_RPC_PERF_ENABLED
+          request_perf.end(false);
+#endif
           ELOG_ERROR << "bad serialize protocol type, conn_id " << conn_id_
                      << ", request ID:" << req_id << ", cost time = "
                      << (std::chrono::steady_clock::now() - tp) /
@@ -328,6 +397,9 @@ class coro_connection : public std::enable_shared_from_this<coro_connection> {
 
       if (ec)
         AS_UNLIKELY {
+#ifdef YLT_RPC_PERF_ENABLED
+          request_perf.end(false);
+#endif
           ELOG_ERROR << "read error: " << ec.message() << ", conn_id "
                      << conn_id_ << ", request ID:" << req_id
                      << ", cost time = "
@@ -346,6 +418,10 @@ class coro_connection : public std::enable_shared_from_this<coro_connection> {
 
       key = rpc_protocol::get_route_key(req_head);
       auto handler = router.get_handler(key);
+#ifdef YLT_RPC_PERF_ENABLED
+      context_info->perf_urma_ = perf_urma;
+      context_info->perf_request_ = std::move(request_perf);
+#endif
       ++rpc_processing_cnt_;
       auto start_execute_time_point = std::chrono::steady_clock::now();
       if (!handler) {
@@ -379,7 +455,13 @@ class coro_connection : public std::enable_shared_from_this<coro_connection> {
                             start_execute_time_point, req_id, ret.first,
                             ret.second, context_info->req_head_,
                             std::move(context_info->resp_attachment_),
-                            std::move(context_info->complete_handler_));
+                            std::move(context_info->complete_handler_)
+#ifdef YLT_RPC_PERF_ENABLED
+                            , ResponsePerfArgs{
+                                std::move(context_info->perf_request_),
+                                context_info->perf_urma_, !ret.first}
+#endif
+                        );
                   });
                 },
                 socket_wrapper_.get_executor());
@@ -425,7 +507,12 @@ class coro_connection : public std::enable_shared_from_this<coro_connection> {
         direct_response_msg<rpc_protocol>(
             start_execute_time_point, req_id, resp_err, resp_buf, req_head,
             std::move(context_info->resp_attachment_),
-            std::move(context_info->complete_handler_));
+            std::move(context_info->complete_handler_)
+#ifdef YLT_RPC_PERF_ENABLED
+            , ResponsePerfArgs{std::move(context_info->perf_request_),
+                               perf_urma, !resp_err}
+#endif
+        );
         context_info->resp_attachment_ = [] {
           return coro_io::data_view{std::string_view{}, -1};
         };
@@ -447,7 +534,11 @@ class coro_connection : public std::enable_shared_from_this<coro_connection> {
       const typename rpc_protocol::req_header &req_head,
       std::function<coro_io::data_view()> &&attachment,
       std::function<void(const std::error_code &, std::size_t)>
-          &&complete_handler) {
+          &&complete_handler
+#ifdef YLT_RPC_PERF_ENABLED
+      , ResponsePerfArgs perf
+#endif
+  ) {
     std::string resp_error_msg;
     if (resp_err) {
       resp_error_msg = std::move(resp_buf);
@@ -455,11 +546,22 @@ class coro_connection : public std::enable_shared_from_this<coro_connection> {
       ELOG_WARN << "rpc route/execute error, error msg: " << resp_error_msg
                 << ", conn_id = " << conn_id_;
     }
+#ifdef YLT_RPC_PERF_ENABLED
+    ylt::rpc_perf::Point frame(ylt::rpc_perf::Key::YLT_RPC_SERVER_FRAME,
+                              ylt::rpc_perf::Level::MODULE, perf.urma);
+#endif
     std::string header_buf = rpc_protocol::prepare_response(
         resp_buf, req_head, attachment().length(), resp_err, resp_error_msg);
+#ifdef YLT_RPC_PERF_ENABLED
+    frame.end(true);
+#endif
 
     response(start_tp, req_id, std::move(header_buf), std::move(resp_buf),
-             std::move(attachment), std::move(complete_handler), nullptr)
+             std::move(attachment), std::move(complete_handler), nullptr
+#ifdef YLT_RPC_PERF_ENABLED
+             , std::move(perf)
+#endif
+    )
         .start([](auto &&) {
         });
   }
@@ -470,22 +572,46 @@ class coro_connection : public std::enable_shared_from_this<coro_connection> {
                     std::function<coro_io::data_view()> &&resp_attachment,
                     const typename rpc_protocol::req_header &req_head,
                     std::function<void(const std::error_code &, std::size_t)>
-                        &&complete_handler) {
+                        &&complete_handler
+#ifdef YLT_RPC_PERF_ENABLED
+                    , ResponsePerfArgs perf
+#endif
+  ) {
+#ifdef YLT_RPC_PERF_ENABLED
+    ylt::rpc_perf::Point frame(ylt::rpc_perf::Key::YLT_RPC_SERVER_FRAME,
+                              ylt::rpc_perf::Level::MODULE, perf.urma);
+#endif
     std::string header_buf = rpc_protocol::prepare_response(
         body_buf, req_head, resp_attachment().size());
+#ifdef YLT_RPC_PERF_ENABLED
+    frame.end(true);
+#endif
     asio::dispatch(
         socket_wrapper_.get_executor()->get_asio_executor(),
         [watcher = weak_from_this(), header_buf = std::move(header_buf),
          body_buf = std::move(body_buf),
          resp_attachment = std::move(resp_attachment),
-         handler = std::move(complete_handler), req_id, start_tp]() mutable {
+         handler = std::move(complete_handler), req_id, start_tp
+#ifdef YLT_RPC_PERF_ENABLED
+         , perf = std::move(perf)
+#endif
+        ]() mutable {
           if (auto self = watcher.lock()) {
             self->response(start_tp, req_id, std::move(header_buf),
                            std::move(body_buf), std::move(resp_attachment),
-                           std::move(handler), self)
+                           std::move(handler), self
+#ifdef YLT_RPC_PERF_ENABLED
+                           , std::move(perf)
+#endif
+            )
                 .start([](auto &&) {
                 });
           }
+#ifdef YLT_RPC_PERF_ENABLED
+          else {
+            perf.request.end(false);
+          }
+#endif
         });
   }
 
@@ -495,15 +621,30 @@ class coro_connection : public std::enable_shared_from_this<coro_connection> {
                       std::string_view error_msg,
                       const typename rpc_protocol::req_header &req_head,
                       std::function<void(const std::error_code &, std::size_t)>
-                          &&complete_handler) {
+                          &&complete_handler
+#ifdef YLT_RPC_PERF_ENABLED
+                      , ResponsePerfArgs perf
+#endif
+  ) {
     std::string body_buf;
+#ifdef YLT_RPC_PERF_ENABLED
+    ylt::rpc_perf::Point frame(ylt::rpc_perf::Key::YLT_RPC_SERVER_FRAME,
+                              ylt::rpc_perf::Level::MODULE, perf.urma);
+#endif
     std::string header_buf =
         rpc_protocol::prepare_response(body_buf, req_head, 0, ec, error_msg);
+#ifdef YLT_RPC_PERF_ENABLED
+    frame.end(true);
+#endif
     asio::dispatch(
         socket_wrapper_.get_executor()->get_asio_executor(),
         [watcher = weak_from_this(), header_buf = std::move(header_buf),
          body_buf = std::move(body_buf), handler = std::move(complete_handler),
-         req_id, start_tp]() mutable {
+         req_id, start_tp
+#ifdef YLT_RPC_PERF_ENABLED
+         , perf = std::move(perf)
+#endif
+        ]() mutable {
           if (auto self = watcher.lock()) {
             self->response(
                     start_tp, req_id, std::move(header_buf),
@@ -511,10 +652,19 @@ class coro_connection : public std::enable_shared_from_this<coro_connection> {
                     []() -> coro_io::data_view {
                       return {};
                     },
-                    std::move(handler), self)
+                    std::move(handler), self
+#ifdef YLT_RPC_PERF_ENABLED
+                    , std::move(perf)
+#endif
+            )
                 .start([](auto &&) {
                 });
           }
+#ifdef YLT_RPC_PERF_ENABLED
+          else {
+            perf.request.end(false);
+          }
+#endif
         });
   }
 
@@ -603,6 +753,10 @@ class coro_connection : public std::enable_shared_from_this<coro_connection> {
     std::pair<std::error_code, size_t> ret;
     while (!write_queue_.empty()) {
       auto &msg = write_queue_.front();
+#ifdef YLT_RPC_PERF_ENABLED
+      auto &perf = std::get<4>(msg);
+      perf.queue.end(true);
+#endif
 #ifdef UNIT_TEST_INJECT
       if (g_action == inject_action::force_inject_connection_close_socket) {
         ELOG_WARN
@@ -633,6 +787,9 @@ class coro_connection : public std::enable_shared_from_this<coro_connection> {
           ret = co_await coro_io::async_write(socket, buffers);
         }
       }
+#ifdef YLT_RPC_PERF_ENABLED
+      perf.request.end(!ret.first && perf.rpc_ok);
+#endif
       auto &complete_handler = std::get<3>(msg);
       if (complete_handler) {
         complete_handler(ret.first, ret.second);
@@ -663,9 +820,16 @@ class coro_connection : public std::enable_shared_from_this<coro_connection> {
       std::string header_buf, std::string body_buf,
       std::function<coro_io::data_view()> resp_attachment,
       std::function<void(const std::error_code, std::size_t)> complete_handler,
-      rpc_conn self) noexcept {
+      rpc_conn self
+#ifdef YLT_RPC_PERF_ENABLED
+      , ResponsePerfArgs perf
+#endif
+  ) noexcept {
     if (has_closed())
       AS_UNLIKELY {
+#ifdef YLT_RPC_PERF_ENABLED
+        perf.request.end(false);
+#endif
         ELOG_DEBUG << "response_msg failed: connection has been closed"
                    << ", conn_id = " << conn_id_ << "request ID:" << req_id;
         co_return;
@@ -679,7 +843,18 @@ class coro_connection : public std::enable_shared_from_this<coro_connection> {
 #endif
     write_queue_.emplace_back(std::move(header_buf), std::move(body_buf),
                               std::move(resp_attachment),
-                              std::move(complete_handler));
+                              std::move(complete_handler)
+#ifdef YLT_RPC_PERF_ENABLED
+                              , std::move(perf)
+#endif
+    );
+#ifdef YLT_RPC_PERF_ENABLED
+    auto &response_perf = std::get<4>(write_queue_.back());
+    if (response_perf.urma) {
+      response_perf.queue.start(ylt::rpc_perf::Key::YLT_RPC_SERVER_RESPONSE_QUEUE,
+                                ylt::rpc_perf::Level::DEBUG, true);
+    }
+#endif
     --rpc_processing_cnt_;
     assert(rpc_processing_cnt_ >= 0);
     ELOG_INFO << "finish rpc function execution, conn_id = " << conn_id_
@@ -705,6 +880,13 @@ class coro_connection : public std::enable_shared_from_this<coro_connection> {
       return;
     }
     has_closed_ = true;
+#ifdef YLT_RPC_PERF_ENABLED
+    for (auto &msg : write_queue_) {
+      auto &perf = std::get<4>(msg);
+      perf.queue.end(false);
+      perf.request.end(false);
+    }
+#endif
     socket_wrapper_.close();
 
     if (quit_callback_) {
@@ -747,7 +929,11 @@ class coro_connection : public std::enable_shared_from_this<coro_connection> {
   // FIXME: queue's performance can be imporved.
   std::deque<
       std::tuple<std::string, std::string, std::function<coro_io::data_view()>,
-                 std::function<void(const std::error_code, std::size_t)>>>
+                  std::function<void(const std::error_code, std::size_t)>
+#ifdef YLT_RPC_PERF_ENABLED
+                  , ResponsePerf
+#endif
+                  >>
       write_queue_;
   bool is_rpc_return_by_callback_{false};
 

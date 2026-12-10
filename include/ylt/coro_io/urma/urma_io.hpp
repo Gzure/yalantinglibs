@@ -76,7 +76,19 @@ wait_urma_write_completion(
 
 template <typename Buffer>
 async_simple::coro::Lazy<std::pair<std::error_code, std::size_t>>
-async_urma_read(urma_socket_t& socket, Buffer&& raw_buffer, bool read_some) {
+async_urma_read(urma_socket_t& socket, Buffer&& raw_buffer, bool read_some
+#ifdef YLT_RPC_PERF_ENABLED
+                , ylt::rpc_perf::Point* first_header_byte = nullptr
+#endif
+) {
+#ifdef YLT_RPC_PERF_ENABLED
+  auto header_arrived = [&] {
+    if (auto* point = std::exchange(first_header_byte, nullptr)) {
+      point->start(ylt::rpc_perf::Key::YLT_RPC_SERVER_FULL,
+                   ylt::rpc_perf::Level::SUB_SYSTEM, true);
+    }
+  };
+#endif
   if (!socket.get_executor().running_in_this_thread())
     co_await coro_io::dispatch(socket.get_executor());
 
@@ -85,6 +97,9 @@ async_urma_read(urma_socket_t& socket, Buffer&& raw_buffer, bool read_some) {
   std::size_t completed = 0;
   for (auto& buffer : buffers) {
     if (socket.remain_read_buffer_size()) {
+#ifdef YLT_RPC_PERF_ENABLED
+      if (buffer.size()) header_arrived();
+#endif
       auto count =
           socket.consume(static_cast<char*>(buffer.data()), buffer.size());
       buffer += count;
@@ -110,6 +125,9 @@ async_urma_read(urma_socket_t& socket, Buffer&& raw_buffer, bool read_some) {
       auto copy_begin = urma_benchmark_profile::enabled()
                             ? urma_benchmark_profile::now_ns()
                             : 0;
+#ifdef YLT_RPC_PERF_ENABLED
+      if (count) header_arrived();
+#endif
       std::memcpy(buffer.data(), reinterpret_cast<void*>(recv.addr), count);
       urma_benchmark_profile::record_since_with_size(
           urma_benchmark_profile::stage::urma_read_copy, copy_begin, count);
@@ -179,8 +197,25 @@ async_urma_read_views(urma_socket_t& socket, std::size_t size) {
 template <typename Buffer>
 async_simple::coro::Lazy<std::pair<std::error_code, std::size_t>> async_write(
     urma_socket_t& socket, Buffer&& raw_buffer) {
+#ifdef YLT_RPC_PERF_ENABLED
+  using ylt::rpc_perf::Key;
+  using ylt::rpc_perf::Level;
+  using ylt::rpc_perf::Point;
+  const bool server = socket.perf_is_server();
+  Point full(server ? Key::YLT_URMA_S_SEND_FULL : Key::YLT_URMA_C_SEND_FULL,
+             Level::KEY_MODULE, true, true);
+  if (!socket.get_executor().running_in_this_thread()) {
+    Point dispatch(Key::YLT_URMA_C_SEND_DISPATCH, Level::DEBUG, !server, true);
+    auto dispatched = co_await coro_io::dispatch(socket.get_executor());
+    dispatch.end(!dispatched.hasError());
+  }
+  Point prep(server ? Key::YLT_URMA_S_SEND_IO_PREP
+                    : Key::YLT_URMA_C_SEND_IO_PREP,
+             Level::MODULE);
+#else
   if (!socket.get_executor().running_in_this_thread())
     co_await coro_io::dispatch(socket.get_executor());
+#endif
 
   std::vector<asio::const_buffer> buffers;
   detail::make_urma_buffers(buffers, raw_buffer);
@@ -193,11 +228,22 @@ async_simple::coro::Lazy<std::pair<std::error_code, std::size_t>> async_write(
              << ", chunk_size=" << socket.get_buffer_size()
              << ", send_window=" << socket.get_send_window_size();
   auto state = std::make_shared<detail::urma_write_completion_state>();
+#ifdef YLT_RPC_PERF_ENABLED
+  prep.end(true);
+#endif
   std::size_t in_flight = 0;
   auto post_next = [&]() -> std::pair<std::error_code, bool> {
     if (buffers.empty())
       return {{}, false};
+#ifdef YLT_RPC_PERF_ENABLED
+    Point acquire(server ? Key::YLT_URMA_S_SEND_BUFFER_ACQUIRE
+                          : Key::YLT_URMA_C_SEND_BUFFER_ACQUIRE,
+                  Level::DEBUG);
+#endif
     auto buffer = socket.get_send_buffer();
+#ifdef YLT_RPC_PERF_ENABLED
+    acquire.end(static_cast<bool>(buffer));
+#endif
     if (!buffer)
       return {std::make_error_code(std::errc::no_buffer_space), false};
     std::size_t length = 0;
@@ -207,8 +253,15 @@ async_simple::coro::Lazy<std::pair<std::error_code, std::size_t>> async_write(
     while (!buffers.empty() && length < socket.get_buffer_size()) {
       auto count = std::min<std::size_t>(buffers.front().size(),
                                          socket.get_buffer_size() - length);
+#ifdef YLT_RPC_PERF_ENABLED
+      Point copy(server ? Key::YLT_URMA_S_SEND_COPY : Key::YLT_URMA_C_SEND_COPY,
+                 Level::MODULE);
+#endif
       std::memcpy(static_cast<char*>(buffer.addr) + length,
                   buffers.front().data(), count);
+#ifdef YLT_RPC_PERF_ENABLED
+      copy.end(true);
+#endif
       length += count;
       buffers.front() += count;
       if (buffers.front().size() == 0)
@@ -235,8 +288,12 @@ async_simple::coro::Lazy<std::pair<std::error_code, std::size_t>> async_write(
     while (!buffers.empty() && in_flight < send_window) {
       auto [ec, posted] = post_next();
       if (ec) {
-        if (in_flight == 0)
+        if (in_flight == 0) {
+#ifdef YLT_RPC_PERF_ENABLED
+          full.end(false);
+#endif
           co_return std::pair{ec, completed};
+        }
         break;
       }
       if (!posted)
@@ -252,14 +309,21 @@ async_simple::coro::Lazy<std::pair<std::error_code, std::size_t>> async_write(
         urma_benchmark_profile::stage::urma_wait_send_completion, wait_begin,
         result.second);
     --in_flight;
-    if (result.first)
+    if (result.first) {
+#ifdef YLT_RPC_PERF_ENABLED
+      full.end(false);
+#endif
       co_return std::pair{result.first, completed};
+    }
     completed += result.second;
   }
   ELOG_DEBUG << "URMA async_write done: total_size=" << total_size
              << ", completed=" << completed;
   urma_benchmark_profile::record_since_with_size(
       urma_benchmark_profile::stage::urma_write_total, total_begin, total_size);
+#ifdef YLT_RPC_PERF_ENABLED
+  full.end(true);
+#endif
   co_return std::pair{std::error_code{}, completed};
 }
 

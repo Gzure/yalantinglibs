@@ -56,6 +56,9 @@ class context_base {
       }
     if (self_->has_closed())
       AS_UNLIKELY {
+#ifdef YLT_RPC_PERF_ENABLED
+        self_->perf_request_.end(false);
+#endif
         ELOG_DEBUG << "response_msg failed: connection has been closed";
         return false;
       }
@@ -88,7 +91,12 @@ class context_base {
           << "request id:" << self_->get_request_id();
     self_->conn_->template response_error<rpc_protocol>(
         time_point_, self_->get_request_id(), error_code, error_msg,
-        self_->req_head_, std::move(self_->complete_handler_));
+        self_->req_head_, std::move(self_->complete_handler_)
+#ifdef YLT_RPC_PERF_ENABLED
+        , coro_connection::ResponsePerfArgs{std::move(self_->perf_request_),
+                                             self_->perf_urma_, false}
+#endif
+    );
   }
   void response_error(coro_rpc::err_code error_code) {
     response_error(error_code, error_code.message());
@@ -116,7 +124,12 @@ class context_base {
                 time_point_, self_->get_request_id(),
                 serialize_proto::serialize(),
                 std::move(self_->resp_attachment_), self_->req_head_,
-                std::move(self_->complete_handler_));
+                std::move(self_->complete_handler_)
+#ifdef YLT_RPC_PERF_ENABLED
+                , coro_connection::ResponsePerfArgs{std::move(self_->perf_request_),
+                                                     self_->perf_urma_, true}
+#endif
+            );
           },
           *rpc_protocol::get_serialize_protocol(self_->req_head_));
     }
@@ -131,7 +144,12 @@ class context_base {
                 time_point_, self_->get_request_id(),
                 serialize_proto::serialize(ret),
                 std::move(self_->resp_attachment_), self_->req_head_,
-                std::move(self_->complete_handler_));
+                std::move(self_->complete_handler_)
+#ifdef YLT_RPC_PERF_ENABLED
+                , coro_connection::ResponsePerfArgs{std::move(self_->perf_request_),
+                                                     self_->perf_urma_, true}
+#endif
+            );
           },
           *rpc_protocol::get_serialize_protocol(self_->req_head_));
 

@@ -234,9 +234,7 @@ async_simple::coro::Lazy<std::pair<std::error_code, std::size_t>> async_write(
     if (buffers.empty())
       return {{}, false};
 #ifdef YLT_RPC_PERF_ENABLED
-    Point acquire(server ? Key::YLT_URMA_S_SEND_BUFFER_ACQUIRE
-                          : Key::YLT_URMA_C_SEND_BUFFER_ACQUIRE,
-                  Level::DEBUG);
+    Point acquire(Key::YLT_URMA_C_SEND_BUFFER_ACQUIRE, Level::DEBUG, !server);
 #endif
     auto buffer = socket.get_send_buffer();
 #ifdef YLT_RPC_PERF_ENABLED

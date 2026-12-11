@@ -75,6 +75,8 @@ struct context_info_t {
 #ifdef YLT_RPC_PERF_ENABLED
   ylt::rpc_perf::SlotHandle perf_request_;
   bool perf_urma_ = false;
+  bool perf_query_reply_io_wait_enabled_ = false;
+  ylt::rpc_perf::Point perf_query_reply_io_wait_;
 #endif
 
  public:
@@ -128,6 +130,10 @@ struct context_info_t {
   uint64_t get_request_id() const noexcept;
 #ifdef YLT_RPC_PERF_ENABLED
   bool perf_is_urma() const noexcept { return perf_urma_; }
+  bool enable_perf_query_reply_io_wait() noexcept {
+    perf_query_reply_io_wait_enabled_ = perf_urma_;
+    return perf_query_reply_io_wait_enabled_;
+  }
 #endif
   std::string_view get_rpc_function_name() const {
     return router_.get_name(key_);
@@ -420,6 +426,7 @@ class coro_connection : public std::enable_shared_from_this<coro_connection> {
       auto handler = router.get_handler(key);
 #ifdef YLT_RPC_PERF_ENABLED
       context_info->perf_urma_ = perf_urma;
+      context_info->perf_query_reply_io_wait_enabled_ = false;
       context_info->perf_request_ = std::move(request_perf);
 #endif
       ++rpc_processing_cnt_;
@@ -447,9 +454,22 @@ class coro_connection : public std::enable_shared_from_this<coro_connection> {
                             << ", request ID:" << req_id;
                     }
                   auto executor = context_info->conn_->get_executor();
+#ifdef YLT_RPC_PERF_ENABLED
+                  if (context_info->perf_query_reply_io_wait_enabled_) {
+                    using ylt::rpc_perf::Key;
+                    context_info->perf_query_reply_io_wait_.start(
+                        Key::YLT_RPC_SERVER_QUERY_REPLY_IO_QUEUE_WAIT,
+                        ylt::rpc_perf::Level::DEBUG, true);
+                  }
+#endif
                   executor->schedule([start_execute_time_point,
                                       context_info = std::move(context_info),
                                       ret = std::move(ret), req_id]() mutable {
+#ifdef YLT_RPC_PERF_ENABLED
+                    if (context_info->perf_query_reply_io_wait_enabled_) {
+                      context_info->perf_query_reply_io_wait_.end(true);
+                    }
+#endif
                     context_info->conn_
                         ->template direct_response_msg<rpc_protocol>(
                             start_execute_time_point, req_id, ret.first,
@@ -546,15 +566,8 @@ class coro_connection : public std::enable_shared_from_this<coro_connection> {
       ELOG_WARN << "rpc route/execute error, error msg: " << resp_error_msg
                 << ", conn_id = " << conn_id_;
     }
-#ifdef YLT_RPC_PERF_ENABLED
-    ylt::rpc_perf::Point frame(ylt::rpc_perf::Key::YLT_RPC_SERVER_FRAME,
-                              ylt::rpc_perf::Level::MODULE, perf.urma);
-#endif
     std::string header_buf = rpc_protocol::prepare_response(
         resp_buf, req_head, attachment().length(), resp_err, resp_error_msg);
-#ifdef YLT_RPC_PERF_ENABLED
-    frame.end(true);
-#endif
 
     response(start_tp, req_id, std::move(header_buf), std::move(resp_buf),
              std::move(attachment), std::move(complete_handler), nullptr
@@ -577,15 +590,8 @@ class coro_connection : public std::enable_shared_from_this<coro_connection> {
                     , ResponsePerfArgs perf
 #endif
   ) {
-#ifdef YLT_RPC_PERF_ENABLED
-    ylt::rpc_perf::Point frame(ylt::rpc_perf::Key::YLT_RPC_SERVER_FRAME,
-                              ylt::rpc_perf::Level::MODULE, perf.urma);
-#endif
     std::string header_buf = rpc_protocol::prepare_response(
         body_buf, req_head, resp_attachment().size());
-#ifdef YLT_RPC_PERF_ENABLED
-    frame.end(true);
-#endif
     asio::dispatch(
         socket_wrapper_.get_executor()->get_asio_executor(),
         [watcher = weak_from_this(), header_buf = std::move(header_buf),
@@ -627,15 +633,8 @@ class coro_connection : public std::enable_shared_from_this<coro_connection> {
 #endif
   ) {
     std::string body_buf;
-#ifdef YLT_RPC_PERF_ENABLED
-    ylt::rpc_perf::Point frame(ylt::rpc_perf::Key::YLT_RPC_SERVER_FRAME,
-                              ylt::rpc_perf::Level::MODULE, perf.urma);
-#endif
     std::string header_buf =
         rpc_protocol::prepare_response(body_buf, req_head, 0, ec, error_msg);
-#ifdef YLT_RPC_PERF_ENABLED
-    frame.end(true);
-#endif
     asio::dispatch(
         socket_wrapper_.get_executor()->get_asio_executor(),
         [watcher = weak_from_this(), header_buf = std::move(header_buf),

@@ -209,9 +209,7 @@ async_simple::coro::Lazy<std::pair<std::error_code, std::size_t>> async_write(
     auto dispatched = co_await coro_io::dispatch(socket.get_executor());
     dispatch.end(!dispatched.hasError());
   }
-  Point prep(server ? Key::YLT_URMA_S_SEND_IO_PREP
-                    : Key::YLT_URMA_C_SEND_IO_PREP,
-             Level::MODULE);
+  Point prep(Key::YLT_URMA_S_SEND_IO_PREP, Level::MODULE, server);
 #else
   if (!socket.get_executor().running_in_this_thread())
     co_await coro_io::dispatch(socket.get_executor());

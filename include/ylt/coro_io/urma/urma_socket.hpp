@@ -521,10 +521,8 @@ struct urma_socket_shared_state_t
     auto slots = std::span(perf_send_slots_.get(), perf_send_capacity_);
     auto completion = ylt::rpc_perf::SlotHandle::acquire(slots);
     auto* cq_point = completion.get();
-    ylt::rpc_perf::Point wr_prepare(
-        perf_server_ ? PerfKey::YLT_URMA_S_SEND_WR_PREP
-                     : PerfKey::YLT_URMA_C_SEND_WR_PREP,
-        PerfLevel::MODULE);
+    ylt::rpc_perf::Point wr_prepare(PerfKey::YLT_URMA_S_SEND_WR_PREP,
+                                    PerfLevel::MODULE, perf_server_);
 #endif
     urma_sge_t sge{reinterpret_cast<uint64_t>(buffer.addr),
                    static_cast<uint32_t>(length),

@@ -1639,6 +1639,35 @@ class coro_rpc_client {
     ylt::rpc_perf::Point perf_resume_;
     bool collect_rpc_perf_ = false;
 
+    void begin_perf_response_wait() noexcept {
+      if (!collect_rpc_perf_) return;
+      auto expected = response_wait_state::unarmed;
+      if (!response_wait_state_.compare_exchange_strong(
+              expected, response_wait_state::starting,
+              std::memory_order_acq_rel)) {
+        return;
+      }
+      perf_response_wait_.start(ylt::rpc_perf::Key::YLT_RPC_CLIENT_RESPONSE_WAIT,
+                                ylt::rpc_perf::Level::MODULE, true);
+      // An early match or error can finish while Start is in progress. Only
+      // the sender may touch the point until it publishes the armed state.
+      expected = response_wait_state::starting;
+      if (!response_wait_state_.compare_exchange_strong(
+              expected, response_wait_state::armed,
+              std::memory_order_acq_rel)) {
+        perf_response_wait_.abandon();
+      }
+    }
+
+    void finish_perf_response_wait(bool success) noexcept {
+      if (!collect_rpc_perf_) return;
+      if (response_wait_state_.exchange(response_wait_state::finished,
+                                        std::memory_order_acq_rel) ==
+          response_wait_state::armed) {
+        perf_response_wait_.end(success);
+      }
+    }
+
     void begin_perf_resume() noexcept {
       if (collect_rpc_perf_) {
         perf_resume_.start(ylt::rpc_perf::Key::YLT_RPC_CLIENT_RESPONSE_RESUME,
@@ -1675,6 +1704,9 @@ class coro_rpc_client {
     void local_error(std::error_code &ec) {
       if (completed_.exchange(true, std::memory_order_acq_rel))
         return;
+#ifdef YLT_RPC_PERF_ENABLED
+      finish_perf_response_wait(false);
+#endif
       timer_->cancel();
       if (trace_) {
         const bool timeout = ec == std::errc::timed_out ||
@@ -1691,6 +1723,12 @@ class coro_rpc_client {
 
    private:
     std::atomic<bool> completed_ = false;
+#ifdef YLT_RPC_PERF_ENABLED
+    enum class response_wait_state { unarmed, starting, armed, finished };
+    std::atomic<response_wait_state> response_wait_state_{
+        response_wait_state::unarmed};
+    ylt::rpc_perf::Point perf_response_wait_;
+#endif
   };
   struct control_t {
 #ifdef GENERATE_BENCHMARK_DATA
@@ -1917,6 +1955,9 @@ class coro_rpc_client {
                    << ", client_id: " << controller->client_id;
         break;
       }
+#ifdef YLT_RPC_PERF_ENABLED
+      handler->finish_perf_response_wait(!ec);
+#endif
       ELOG_TRACE << "find request ID: " << header.seq_num
                  << ". start notify response handler"
                  << ", client_id: " << controller->client_id;
@@ -1930,6 +1971,11 @@ class coro_rpc_client {
         ret.first = std::make_error_code(std::errc::message_size);
         break;
       }
+#ifdef YLT_RPC_PERF_ENABLED
+      ylt::rpc_perf::Point body_read(
+          ylt::rpc_perf::Key::YLT_RPC_CLIENT_RESPONSE_BODY_READ,
+          ylt::rpc_perf::Level::MODULE, !ec && handler->collect_rpc_perf_, true);
+#endif
       uint32_t body_len = header.length;
       struct_pack::detail::resize(
           controller->resp_buffer_.read_buf_,
@@ -1999,6 +2045,9 @@ class coro_rpc_client {
         }
       }
       const auto receive_end = std::chrono::steady_clock::now();
+#ifdef YLT_RPC_PERF_ENABLED
+      body_read.end(!ret.first);
+#endif
       auto cost_time = (receive_end - tp) / std::chrono::microseconds(1);
       if (ret.first) {
         ELOG_ERROR << "read rpc body failed, error msg:" << ret.first.message()
@@ -2246,6 +2295,9 @@ class coro_rpc_client {
       }
       co_return build_failed_rpc_result<rpc_return_t>(std::move(result));
     }
+#ifdef YLT_RPC_PERF_ENABLED
+    handler->begin_perf_response_wait();
+#endif
     // Ensure at most one recv coroutine runs per connection.
     if (!control_->recv_running_.exchange(true)) {
       control_->socket_wrapper_.visit([control_ = control_](auto &socket) {
